@@ -164,12 +164,6 @@ public class NativeTransportService
         return server;
     }
 
-    /**
-     * Exposed for {@code GracefulDisconnectTest} (a distributed dtest, so this must stay public rather
-     * than package-private like {@link #getServer()}/{@link #getWorkerGroup()}). No production caller —
-     * {@link org.apache.cassandra.transport.Server#gracefulDisconnect()} calls the equivalent method on
-     * its own {@code Server} instance directly.
-     */
     @VisibleForTesting
     public ChannelGroup getChannelsSubscribedToGracefulDisconnect()
     {

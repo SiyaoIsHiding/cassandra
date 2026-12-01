@@ -177,11 +177,6 @@ public final class ClientMetrics
         protocolException.mark();
     }
 
-    public void incrementConnectionsDraining()
-    {
-        connectionsDraining.incrementAndGet();
-    }
-
     public void decrementConnectionsDraining()
     {
         connectionsDraining.decrementAndGet();

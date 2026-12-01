@@ -34,6 +34,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
 import com.google.common.annotations.VisibleForTesting;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -60,6 +61,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.ServerChannel;
 import io.netty.channel.epoll.EpollEventLoopGroup;
 import io.netty.channel.group.ChannelGroup;
 import io.netty.channel.group.ChannelMatcher;
@@ -155,9 +157,13 @@ public class Server implements CassandraDaemon.Server
         stopAcceptingNewConnections();
 
         ChannelGroup draining = getChannelsSubscribedToGracefulDisconnect();
-        ClientMetrics.instance.connectionsDraining.set(draining.size());
-        draining.forEach(channel ->
-            channel.closeFuture().addListener(future -> ClientMetrics.instance.decrementConnectionsDraining()));
+        // Snapshot the group once: it is weakly consistent and channels remove themselves on close, so the
+        // count and the close listeners must refer to the same set of channels to keep the gauge accurate.
+        // A listener on an already-closed channel fires immediately, which keeps the count balanced.
+        List<Channel> snapshot = new ArrayList<>(draining);
+        ClientMetrics.instance.connectionsDraining.set(snapshot.size());
+        for (Channel channel : snapshot)
+            channel.closeFuture().addListener(future -> ClientMetrics.instance.decrementConnectionsDraining());
 
         connectionTracker.send(new Event.GracefulDisconnect());
 
@@ -438,12 +444,15 @@ public class Server implements CassandraDaemon.Server
 
         int countConnectedClients()
         {
-            /*
-              - When server is running: allChannels contains all clients' connections (channels)
-                plus one additional channel used for the server's own bootstrap.
-               - When server is stopped: the size is 0
-            */
-            return allChannels.size() != 0 ? allChannels.size() - 1 : 0;
+            // allChannels may also contain the server's own bind channel, but it is removed (closed) early
+            // during shutdown, so count client channels explicitly rather than assuming size() - 1.
+            int count = 0;
+            for (Channel c : allChannels)
+            {
+                if (!(c instanceof ServerChannel))
+                    count++;
+            }
+            return count;
         }
 
         int countConnectedClients(Predicate<ServerConnection> predicate)

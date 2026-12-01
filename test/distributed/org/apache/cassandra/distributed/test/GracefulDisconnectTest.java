@@ -23,7 +23,10 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.awaitility.Awaitility;
 import org.junit.BeforeClass;
@@ -31,10 +34,11 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.distributed.Cluster;
-import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.metrics.ClientMetrics;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.CassandraDaemon;
 import org.apache.cassandra.transport.Event;
 import org.apache.cassandra.transport.Message;
@@ -138,7 +142,7 @@ public class GracefulDisconnectTest
     }
 
     @Test
-    public void testRegisterGracefulDisconnectRejectedOnV4() throws IOException
+    public void testSubscriptionViaREGISTEROnV4() throws IOException
     {
         try (Cluster cluster = buildCluster(1, true))
         {
@@ -147,8 +151,8 @@ public class GracefulDisconnectTest
             {
                 client.connect(false);
 
-                assertThatThrownBy(() -> client.execute(new RegisterMessage(Collections.singletonList(Event.Type.GRACEFUL_DISCONNECT))))
-                .hasCauseInstanceOf(org.apache.cassandra.transport.ProtocolException.class);
+                Message.Response response = client.execute(new RegisterMessage(Collections.singletonList(Event.Type.GRACEFUL_DISCONNECT)));
+                assertThat(response).isInstanceOf(ReadyMessage.class);
 
                 int subscribedCount = cluster.get(1).callOnInstance(() ->
                                                                     CassandraDaemon.getInstanceForTesting()
@@ -157,8 +161,8 @@ public class GracefulDisconnectTest
                                                                                    .size());
 
                 assertThat(subscribedCount)
-                .as("V4 client should not be able to subscribe")
-                .isEqualTo(0);
+                .as("Graceful disconnect is supported from protocol v4, so a V4 client should be able to subscribe")
+                .isEqualTo(1);
             }
         }
     }
@@ -280,11 +284,17 @@ public class GracefulDisconnectTest
     @Test
     public void testInFlightQueryCompletesDuringDrain() throws Exception
     {
-        try (Cluster cluster = buildCluster(1, true))
+        try (Cluster cluster = buildMultiNodeCluster(2, true))
         {
-            cluster.schemaChange("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
-            cluster.schemaChange("CREATE TABLE ks.tbl (id int PRIMARY KEY, val text)");
-            cluster.get(1).executeInternal("INSERT INTO ks.tbl (id, val) VALUES (1, 'test_val')");
+            // Hold node 1's replica read to node 2 (sent from the native request thread) until node 1 has
+            // started draining, so the query is guaranteed to be in flight when GRACEFUL_DISCONNECT is sent.
+            CountDownLatch requestInFlight = new CountDownLatch(1);
+            CountDownLatch releaseRequest = new CountDownLatch(1);
+            cluster.filters().outbound().verbs(Verb.READ_REQ.id).from(1).to(2).messagesMatching((from, to, message) -> {
+                requestInFlight.countDown();
+                Uninterruptibles.awaitUninterruptibly(releaseRequest, 30, TimeUnit.SECONDS);
+                return false;
+            }).drop();
 
             InetSocketAddress nativeAddr = cluster.get(1).config().broadcastAddress();
             try (SimpleClient client = SimpleClient.builder(nativeAddr.getHostString(), 9042)
@@ -294,25 +304,38 @@ public class GracefulDisconnectTest
                 client.connect(false);
                 client.execute(new RegisterMessage(Collections.singletonList(Event.Type.GRACEFUL_DISCONNECT)));
 
-                CompletableFuture<Void> drainFuture = CompletableFuture.runAsync(() -> {
-                    cluster.get(1).nodetool("drain");
-                });
+                CompletableFuture<Message.Response> query = CompletableFuture.supplyAsync(() ->
+                    client.execute(new QueryMessage("SELECT val FROM ks.tbl WHERE id = 1",
+                                                    QueryOptions.forInternalCalls(ConsistencyLevel.ALL, Collections.emptyList()))));
+                assertThat(requestInFlight.await(30, TimeUnit.SECONDS))
+                .as("the query should reach the coordinator before drain starts")
+                .isTrue();
 
-                Message.Response response = client.execute(new org.apache.cassandra.transport.messages.QueryMessage(
-                "SELECT val FROM ks.tbl WHERE id = 1",
-                org.apache.cassandra.cql3.QueryOptions.DEFAULT
-                ));
+                CompletableFuture<Void> drainFuture = CompletableFuture.runAsync(() ->
+                    cluster.get(1).nodetoolResult("drain").asserts().success());
 
-                assertThat(response)
-                .as("Query must succeed during drain without connection drop or timeout")
-                .isInstanceOf(org.apache.cassandra.transport.messages.ResultMessage.Rows.class);
+                // The client has been told to drain while its query is still being processed by the server.
+                Awaitility.await()
+                          .atMost(30, TimeUnit.SECONDS)
+                          .until(client::isDraining);
+                assertThat(query.isDone()).isFalse();
 
-                drainFuture.get(10, TimeUnit.SECONDS);
+                releaseRequest.countDown();
 
-                assertThatThrownBy(() -> {
-                    SimpleClient newClient = SimpleClient.builder(nativeAddr.getHostString(), 9042).build();
-                    newClient.connect(false);
-                }).isNotNull();
+                assertThat(query.get(30, TimeUnit.SECONDS))
+                .as("an in-flight query must complete during drain without connection drop or timeout")
+                .isInstanceOf(ResultMessage.Rows.class);
+
+                drainFuture.get(30, TimeUnit.SECONDS);
+
+                assertThat(client.isConnected())
+                .as("the client closes its connection once its in-flight query has completed")
+                .isFalse();
+
+                long forcedCount = cluster.get(1).callOnInstance(() -> ClientMetrics.instance.forcedDisconnects.getCount());
+                assertThat(forcedCount)
+                .as("a client that closed after its in-flight query completed must not be force-disconnected")
+                .isEqualTo(0);
             }
         }
     }
@@ -333,7 +356,7 @@ public class GracefulDisconnectTest
             cluster.get(1).nodetool("drain");
 
             long forcedCount = cluster.get(1).callOnInstance(() ->
-                org.apache.cassandra.metrics.ClientMetrics.instance.forcedDisconnects.getCount()
+                ClientMetrics.instance.forcedDisconnects.getCount()
             );
             assertThat(forcedCount).as("ForcedDisconnects metric should be 0 for a cooperative client").isEqualTo(0);
         }
@@ -352,10 +375,10 @@ public class GracefulDisconnectTest
                                   .start();
         cluster.schemaChange("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': " + nodeCount + '}');
         cluster.schemaChange("CREATE TABLE ks.tbl (id int PRIMARY KEY, val text)");
-        // A coordinated write at CL.ALL, unlike executeInternal (which only writes to node 1's local
-        // storage), actually replicates to every node - required since otherClient below reads from a
-        // different node than the one being drained.
-        cluster.coordinator(1).execute("INSERT INTO ks.tbl (id, val) VALUES (1, 'test_val')", ConsistencyLevel.ALL);
+        // Write the row to every node's local storage, since the tests below read it from nodes other
+        // than the one being drained.
+        for (int i = 1; i <= nodeCount; i++)
+            cluster.get(i).executeInternal("INSERT INTO ks.tbl (id, val) VALUES (1, 'test_val')");
         return cluster;
     }
 
@@ -378,9 +401,8 @@ public class GracefulDisconnectTest
 
             // Registered, but deliberately does not close itself on receiving the event - so the only
             // thing keeping its connection alive (and serving requests) is the server's grace period,
-            // not client cooperation. That isolates exactly what this test is about: contrast with
-            // testWithoutGracefulDisconnectConnectionDiesWithoutWarning, which probes an identically-
-            // registered connection with the feature off.
+            // not client cooperation. Contrast with testWithoutGracefulDisconnectQueryFails, which probes
+            // the same scenario with the feature off.
             try (SimpleClient drainingClient = SimpleClient.builder(drainingAddr.getHostString(), 9042)
                                                             .protocolVersion(ProtocolVersion.V5)
                                                             .ignoreGracefulDisconnect()
@@ -408,17 +430,15 @@ public class GracefulDisconnectTest
                           .until(() -> !cluster.get(1).callOnInstance(() ->
                               CassandraDaemon.getInstanceForTesting().nativeTransportService().isRunning()));
 
-                // A short, fixed buffer for the handful of fast, CPU-bound steps that run between
-                // isRunning() flipping and the disabled path's immediate connectionTracker.closeAll()
-                // (closing the bind channel, an idle dispatcher check). Unlike the preamble above, these
-                // don't depend on unpredictable background work, so a small constant safely covers them
-                // on any machine while barely denting the 4-second grace period's margin on this path.
-                Thread.sleep(500);
+                // Wait until GRACEFUL_DISCONNECT has been sent, i.e. the grace period is running.
+                Awaitility.await()
+                          .atMost(15, TimeUnit.SECONDS)
+                          .until(() -> cluster.get(1).callOnInstance(() -> ClientMetrics.instance.connectionsDraining.get()) == 1);
 
                 // With native transport shutdown confirmed underway, a request made now is not merely
                 // rejected cleanly - it is processed normally, because the grace period is still running.
                 // That is the actual value graceful disconnect buys you. If this were run with the feature
-                // disabled (see testWithoutGracefulDisconnectConnectionDiesWithoutWarning, or flip the flag
+                // disabled (see testWithoutGracefulDisconnectQueryFails, or flip the flag
                 // above to false), the connection would already be gone by now and this call would fail
                 // with a timeout instead of returning a value.
                 assertThat(selectVal(drainingClient))
@@ -449,11 +469,7 @@ public class GracefulDisconnectTest
             InetSocketAddress drainingAddr = cluster.get(1).config().broadcastAddress();
             InetSocketAddress otherAddr = cluster.get(2).config().broadcastAddress();
 
-            // Registered, but deliberately does not close itself on receiving the event - so the only
-            // thing keeping its connection alive (and serving requests) is the server's grace period,
-            // not client cooperation. That isolates exactly what this test is about: contrast with
-            // testWithoutGracefulDisconnectConnectionDiesWithoutWarning, which probes an identically-
-            // registered connection with the feature off.
+            // Same scenario as testGracefulDisconnectAllowsInFlightAndOtherNodesToProceed, with the feature off.
             try (SimpleClient drainingClient = SimpleClient.builder(drainingAddr.getHostString(), 9042)
                                                            .protocolVersion(ProtocolVersion.V5)
                                                            .ignoreGracefulDisconnect()
@@ -480,12 +496,13 @@ public class GracefulDisconnectTest
                           .until(() -> !cluster.get(1).callOnInstance(() ->
                                                                       CassandraDaemon.getInstanceForTesting().nativeTransportService().isRunning()));
 
-                // A short, fixed buffer for the handful of fast, CPU-bound steps that run between
-                // isRunning() flipping and the disabled path's immediate connectionTracker.closeAll()
-                // (closing the bind channel, an idle dispatcher check). Unlike the preamble above, these
-                // don't depend on unpredictable background work, so a small constant safely covers them
-                // on any machine while barely denting the 4-second grace period's margin on this path.
-                Thread.sleep(500);
+                // Without graceful disconnect the server closes the connection without warning.
+                Awaitility.await()
+                          .atMost(15, TimeUnit.SECONDS)
+                          .until(() -> !drainingClient.isConnected());
+                assertThat(drainingClient.isDraining())
+                .as("the client was never warned before its connection was closed")
+                .isFalse();
 
                 assertThatThrownBy(() -> selectVal(drainingClient))
                 .as("without graceful disconnect, query should timeout")
@@ -494,12 +511,6 @@ public class GracefulDisconnectTest
                 assertThat(selectVal(otherClient)).isEqualTo("test_val");
 
                 drainFuture.get(30, TimeUnit.SECONDS);
-
-                // Once the full grace period elapses, a connection that never cooperated is force-closed -
-                // but only after remaining usable for the whole window probed above.
-                assertThat(drainingClient.isConnected())
-                .as("the connection is force-closed once the grace period runs out")
-                .isFalse();
 
                 // Other nodes keep working after the drain completes too.
                 assertThat(selectVal(otherClient)).isEqualTo("test_val");

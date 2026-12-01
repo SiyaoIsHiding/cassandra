@@ -115,7 +115,11 @@ public class SimpleClient implements Closeable
     // Test-only: simulates an uncooperative client that ignores GRACEFUL_DISCONNECT instead of closing
     // its channel, so the server is forced to close it once the grace period expires.
     private final boolean ignoreGracefulDisconnect;
-    private final AtomicBoolean draining = new AtomicBoolean(false);
+    // Guarded by drainLock: admission of new requests and the decision to close after GRACEFUL_DISCONNECT
+    // must be atomic, so a request admitted just before the event is never cut off by the close.
+    private final Object drainLock = new Object();
+    private volatile boolean draining = false;
+    private int inFlight = 0;
 
     protected final ResponseHandler responseHandler = new ResponseHandler(this);
     protected final Connection.Tracker tracker = new ConnectionTracker();
@@ -124,7 +128,7 @@ public class SimpleClient implements Closeable
     protected Connection connection;
     protected Bootstrap bootstrap;
     protected Channel channel;
-    private volatile ChannelFuture lastWriteFuture;
+    protected ChannelFuture lastWriteFuture;
 
     protected String compression;
 
@@ -281,7 +285,7 @@ public class SimpleClient implements Closeable
      */
     public boolean isDraining()
     {
-        return draining.get();
+        return draining;
     }
 
     /**
@@ -375,10 +379,7 @@ public class SimpleClient implements Closeable
 
     public Message.Response execute(Message.Request request, boolean throwOnErrorResponse)
     {
-        if (draining.get())
-        {
-            throw new RuntimeException("Connection is draining (GRACEFUL_DISCONNECT received)");
-        }
+        beginRequests(1);
         try
         {
             request.attach(connection);
@@ -394,16 +395,23 @@ public class SimpleClient implements Closeable
         {
             throw new UncheckedInterruptedException(e);
         }
+        finally
+        {
+            endRequests(1);
+        }
     }
 
     public Map<Message.Request, Message.Response> execute(List<Message.Request> requests)
     {
+        int admitted = 0;
         try
         {
             Map<Message.Request, Message.Response> rrMap = new HashMap<>();
 
             if (version.isGreaterOrEqualTo(ProtocolVersion.V5))
             {
+                beginRequests(requests.size());
+                admitted = requests.size();
                 for (int i = 0; i < requests.size(); i++)
                 {
                     Message.Request message = requests.get(i);
@@ -436,6 +444,11 @@ public class SimpleClient implements Closeable
         {
             throw new UncheckedInterruptedException(e);
         }
+        finally
+        {
+            if (admitted > 0)
+                endRequests(admitted);
+        }
     }
 
     /**
@@ -450,15 +463,43 @@ public class SimpleClient implements Closeable
         return source == null ? 0 : source.header.streamId;
     }
 
+    /**
+     * Admits {@code count} requests, failing if a {@code GRACEFUL_DISCONNECT} has already been received.
+     */
+    private void beginRequests(int count)
+    {
+        synchronized (drainLock)
+        {
+            if (draining)
+                throw new RuntimeException("Connection is draining (GRACEFUL_DISCONNECT received)");
+            inFlight += count;
+        }
+    }
+
+    /**
+     * Marks {@code count} admitted requests as complete, closing the connection once the last one finishes
+     * if a {@code GRACEFUL_DISCONNECT} was received in the meantime.
+     */
+    private void endRequests(int count)
+    {
+        synchronized (drainLock)
+        {
+            inFlight -= count;
+            if (draining && inFlight == 0)
+                channel.close();
+        }
+    }
+
     private void handleGracefulDisconnect()
     {
-        draining.set(true);
-        channel.eventLoop().execute(() -> {
-            ChannelFuture writeFuture = lastWriteFuture;
-            ChannelFuture closeAfter = (writeFuture != null) ? writeFuture : channel.newSucceededFuture();
-            closeAfter.addListener(f -> channel.close());
-        });
         channel.closeFuture().addListener(f -> bootstrap.group().shutdownGracefully());
+        synchronized (drainLock)
+        {
+            draining = true;
+            // Stop admitting new requests, and close as soon as every already-admitted request has its response.
+            if (inFlight == 0)
+                channel.close();
+        }
     }
 
     public interface EventHandler

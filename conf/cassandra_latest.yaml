@@ -1127,8 +1127,11 @@ native_transport_allow_older_protocols: true
 
 graceful_disconnect_enabled: true
 
-# Time given to clients to stop sending new requests after the GRACEFUL_DISCONNECT event is emitted.
-# graceful_disconnect_grace_period: 5s
+# Time given to clients to finish their in-flight requests and close their connections after the
+# GRACEFUL_DISCONNECT event is emitted. Connections still open when it expires are force-closed.
+# It should be longer than native_transport_timeout (12s by default), otherwise requests that are
+# legitimately still running can be cut off; a warning is logged at startup if it is shorter.
+# graceful_disconnect_grace_period: 15s
 
 # The address or interface to bind the native transport server to.
 #

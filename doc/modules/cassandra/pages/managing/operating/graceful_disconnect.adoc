@@ -3,24 +3,42 @@
 == Vocabulary
 
 in-band:: same connection
-In-flight requests:: requests that have been sent but not yet completed
+In-flight requests:: requests that a client has sent but has not received the response
 
 == Introduction
 
 When a Cassandra node has to be taken offline client drivers have no reliable, in-band signal that the node is going away.
 
 * Drivers keep sending requests to a shutting-down node until they hit a socket close or timeout.
-* In-flight requests are abandoned, producing `ReadTimeoutException` errors on the client side.
-* Retry storms emerge as clients simultaneously rediscover the topology.
+* In-flight requests are abandoned, producing client visible timeouts.
 
 == Solution
 
-Introduce an in-band signal — `GRACEFUL_DISCONNECT` — so that the server can notify clients (that have subscribed) connection before closing it. This gives drivers time to:
+Introduce an in-band EVENT — `GRACEFUL_DISCONNECT` — so that the server can notify clients (that have subscribed) connection before closing it. This gives drivers time to:
 
 . Stop sending new requests on that connection/node.
 . Let all in-flight requests complete.
 . Close that socket connection (this notifies server that there are no pending queries on client side).
-. Try reconnecting with exponential backoff.
+
+Graceful disconnect is available from native protocol v4.
+
+== Shutdown Paths
+
+Graceful disconnect applies to the following ways of stopping a node:
+
+[cols="3,1", options="header"]
+|===
+| Way to disconnect | Graceful disconnect?
+| `nodetool disablebinary` | yes
+| `nodetool disablebinary -f` ("Use -f to interrupt client requests that have already started") | no
+| `nodetool drain` | yes
+| `nodetool stopdaemon` | yes
+| `nodetool decommission` | yes
+| `nodetool decommission -f` | yes
+| JVM shutdown hook / `SIGTERM` / `systemctl stop` | yes
+| `ccm node1 stop` (`SIGTERM`) | yes
+| `SIGKILL` | no
+|===
 
 == New Configurations Introduced
 
@@ -31,8 +49,10 @@ Introduce an in-band signal — `GRACEFUL_DISCONNECT` — so that the server can
 |===
 | Parameter | Type | Description | Default
 | `graceful_disconnect_enabled` | Boolean | A configuration that enables server to perform graceful disconnect. | false
-| `graceful_disconnect_grace_period` | Duration (ms) | A configuration that determines after how much time to force close a socket connection, if there is any pending connection from driver side. | 5s
+| `graceful_disconnect_grace_period` | Duration (ms) | A configuration that determines after how much time to force close a socket connection, if there is any pending connection from driver side. | 15s
 |===
+
+`graceful_disconnect_grace_period` should be longer than `native_transport_timeout` (12s by default), so that requests that are still legitimately running are not cut off by the forced disconnect. A warning is logged at startup if it is shorter.
 
 == Client Compatibility & Upgrade Strategy
 
@@ -48,9 +68,9 @@ To benefit from graceful draining, a compatible driver must be used.
 |===
 | Driver | Status
 | Java | https://issues.apache.org/jira/browse/CASSJAVA-124[In progress]
-| Python | https://issues.apache.org/jira/browse/CASSPYTHON-16[In progress]
-| Node.js | https://issues.apache.org/jira/browse/CASSNODEJS-5[In progress]
-| Go | https://issues.apache.org/jira/browse/CASSGO-117[In progress]
+| Python | https://issues.apache.org/jira/browse/CASSPYTHON-16[Not started]
+| Node.js | https://issues.apache.org/jira/browse/CASSNODEJS-5[Not started]
+| Go | https://issues.apache.org/jira/browse/CASSGO-117[Not started]
 | C++ | https://issues.apache.org/jira/browse/CASSCPP-7[In progress]
 |===
 
@@ -78,7 +98,7 @@ No special coordination is needed. Drivers handle both peers transparently withi
 
 === What if the driver does not support `GRACEFUL_DISCONNECT`?
 
-If the driver never sent `REGISTER` for this event type (legacy driver, or a compatible driver connected to a legacy node), the server applies *standard TCP teardown* — the same behavior as before this feature existed. There is no error, no retry storm specific to this feature, and no action required from operators.
+If the driver never sent `REGISTER` for this event type (legacy driver, or a compatible driver connected to a legacy node), the server applies *standard TCP teardown* — the same behavior as before this feature existed. There is no error and no action required from operators.
 
 This is the designed fallback and not an error condition.
 
